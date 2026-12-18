@@ -410,6 +410,8 @@ button[kind="primary"]:hover,[data-testid="stBaseButton-primary"]:hover{filter:b
 .dg summary b{font:700 19px 'Rajdhani',sans-serif;letter-spacing:1.5px;color:#ececf2;min-width:130px}
 .dg summary .tot{margin-left:auto;font:600 17px 'Rajdhani',sans-serif;color:#ececf2}
 .dg .tw{padding:0 22px 18px;max-height:none}
+.cli{background:#050507;color:#cfeedd;font:13px/1.5 'JetBrains Mono',Consolas,'Courier New',monospace;padding:14px 16px;height:460px;overflow:auto;display:flex;flex-direction:column-reverse;white-space:pre;border-top:3px solid var(--ac);margin-bottom:10px}
+.cli .c{color:#ffffff;font-weight:600}.cli .e{color:var(--due)}.cli .ok{color:var(--ok)}.cli .w{color:#ffd166}.cli .p{color:var(--cr)}
 @media (max-width:900px){.cols{grid-template-columns:1fr}.hero h1{font-size:32px}.split{width:100%}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 """
@@ -554,6 +556,869 @@ def ledger_html(view):
 # <<END THEME>>
 
 # =============================================================================
+# 4c. ADMIN COMMAND CONSOLE  (Cisco-style CLI; calls the same functions as the screens)
+# =============================================================================
+import difflib
+import re as _re
+import shlex
+from datetime import timedelta
+
+CLI_MAX_LINES = 500
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+class CliError(Exception):
+    def __init__(self, msg, tok=None):
+        super().__init__(msg)
+        self.msg, self.tok = msg, tok
+
+
+class _Buf(list):
+    def say(self, text, kind="o"):
+        for ln in str(text).split("\n"):
+            self.append((kind, ln))
+
+
+def _cli():
+    if "cli" not in st.session_state:
+        st.session_state.cli = {
+            "mode": "exec", "priv": True, "member": None, "entry": None, "staged": None, "orig": None,
+            "pending": None, "test": False, "hist": [], "export": False,
+            "out": [("ok", "Bethak admin console. Type ? for help, or open the command reference below.")]}
+    return st.session_state.cli
+
+
+def _prompt(cli):
+    base = {"exec": "bethak" + ("#" if cli["priv"] else ">"), "config": "bethak(config)#",
+            "member": "bethak(config-member)#", "entry": "bethak(config-entry)#"}[cli["mode"]]
+    return ("[TEST] " if cli["test"] else "") + base
+
+
+# ---- argument helpers --------------------------------------------------------
+def _need(t, n):
+    if len(t) <= n:
+        raise CliError("% Incomplete command.")
+
+
+def _pick(word, options, i, what, keyword=False):
+    w = word.lower()
+    for o in options:
+        if o.lower() == w:
+            return o
+    hits = [o for o in options if o.lower().startswith(w)]
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        raise CliError(f'% Ambiguous {what} "{word}": {", ".join(hits)}', i)
+    if keyword:
+        raise CliError("% Invalid input detected at '^' marker.", i)
+    sug = difflib.get_close_matches(w, [o.lower() for o in options], 1, 0.6)
+    hint = next((o for o in options if sug and o.lower() == sug[0]), None)
+    raise CliError(f'% Unknown {what} "{word}"' + (f" - did you mean {hint}?" if hint else ""), i)
+
+
+def _member(word, i):
+    return _pick(word, all_users, i, "member")
+
+
+def _group(word, i):
+    return _pick(word, list(GROUPS), i, "group")
+
+
+def _date(word, i):
+    w, t = word.lower(), date.today()
+    if w == "today":
+        return t
+    if w == "yesterday":
+        return t - timedelta(days=1)
+    try:
+        m = _re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", w)
+        if m:
+            return date(int(m[1]), int(m[2]), int(m[3]))
+        m = _re.fullmatch(r"(\d{1,2})[-/](\d{1,2})(?:[-/](\d{4}))?", w)
+        if m:
+            return date(int(m[3] or t.year), int(m[2]), int(m[1]))
+        m = _re.fullmatch(r"(\d{1,2})([a-z]{3})(\d{4})?", w)
+        if m and m[2] in _MONTHS:
+            return date(int(m[3] or t.year), _MONTHS[m[2]], int(m[1]))
+    except ValueError:
+        pass
+    raise CliError(f'% Invalid date "{word}" - use today, yesterday, 2026-12-17, 17-12 or 17dec', i)
+
+
+def _amount(word, i):
+    try:
+        a = money(word)
+    except Exception:
+        raise CliError(f'% Invalid amount "{word}"', i)
+    if a <= 0:
+        raise CliError("% Amount must be greater than zero", i)
+    return a
+
+
+def _int(word, i):
+    if not word.isdigit():
+        raise CliError(f'% Expected a number, got "{word}"', i)
+    return int(word)
+
+
+def _opts(t, k, spec):
+    """Parse trailing keyword options, e.g. date 17dec note "cash"."""
+    res = {}
+    while k < len(t):
+        key = _pick(t[k], list(spec), k, "option", keyword=True)
+        if spec[key] == "flag":
+            res[key] = True
+            k += 1
+            continue
+        _need(t, k + 1)
+        v, j, kind = t[k + 1], k + 1, spec[key]
+        res[key] = (_date(v, j) if kind == "date" else _member(v, j) if kind == "member"
+                    else _int(v, j) if kind == "int" else v)
+        k += 2
+    return res
+
+
+def _entry_row(entry_id, i):
+    row = df_expenses[df_expenses["id"] == entry_id]
+    if row.empty:
+        raise CliError(f"% Entry #{entry_id} not found", i)
+    return row.iloc[0]
+
+
+def _table(headers, rows):
+    rows = [[("" if c is None or (isinstance(c, float) and pd.isna(c)) else str(c)) for c in r] for r in rows]
+    w = [max([len(str(h))] + [len(r[i]) for r in rows]) for i, h in enumerate(headers)]
+    fmt = lambda r: "  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip()
+    return "\n".join([fmt([str(h) for h in headers]), fmt(["-" * x for x in w])] + [fmt(r) for r in rows])
+
+
+def _bal_txt(b):
+    b = float(b)
+    return f"{b:,.2f} due" if b > 0.005 else (f"{-b:,.2f} credit" if b < -0.005 else "settled")
+
+
+def _bal(u):
+    return money(balances.get(u, 0))
+
+
+def _status_txt(r):
+    if r.entry_type == "payment":
+        return "💳 payment"
+    return {"paid": "✅ paid", "partial": f"🟡 {r.open_amount:.2f} left"}.get(r.status, "❌ open")
+
+
+def _act(cli, buf, preview, fn, need="y"):
+    """Show the preview; in test mode stop there, otherwise wait for confirmation."""
+    buf.say(preview, "p")
+    if cli["test"]:
+        buf.say("[TEST] Preview only - nothing saved.", "w")
+        return
+    cli["pending"] = {"need": need, "fn": fn}
+    buf.say("Proceed? [confirm] (y/N)" if need == "y" else "Type DELETE to confirm (anything else cancels):", "w")
+
+
+# ---- show --------------------------------------------------------------------
+SHOW_SUBS = ["summary", "balance", "members", "groups", "ledger", "day", "entry", "activities", "history", "system"]
+
+
+def _show(cli, t, i, buf):
+    _need(t, i)
+    sub = _pick(t[i], SHOW_SUBS, i, "show command", keyword=True)
+    a = i + 1
+    if sub == "summary":
+        due = sum(b for b in balances.values() if b > 0)
+        cr = sum(-b for b in balances.values() if b < 0)
+        rec = df_expenses.loc[df_expenses["entry_type"] == "payment", "amount"].sum()
+        buf.say(_table(["Outstanding dues", "Credit held", "Total received", "Records"],
+                       [[f"{due:,.2f} {CURRENCY}", f"{cr:,.2f} {CURRENCY}", f"{rec:,.2f} {CURRENCY}", len(df_expenses)]]))
+    elif sub == "balance":
+        if len(t) <= a or t[a].lower() == "all":
+            buf.say(_table(["Name", "Members", "Balance"],
+                           [[e["name"], e["caption"], _bal_txt(e["balance"])] for e in entity_balances()]))
+        elif t[a].lower() == "group":
+            _need(t, a + 1)
+            g = _group(t[a + 1], a + 1)
+            rows = [[m, _bal_txt(balances.get(m, 0))] for m in GROUPS[g]]
+            rows.append(["TOTAL", _bal_txt(sum(balances.get(m, 0) for m in GROUPS[g]))])
+            buf.say(f"{g}\n" + _table(["Member", "Balance"], rows))
+        else:
+            u = _member(t[a], a)
+            buf.say(f"{u}: {_bal_txt(balances.get(u, 0))}")
+            op = df_view[(df_view["user_name"] == u) & (df_view["entry_type"] == "charge") & (df_view["status"] != "paid")]
+            if len(op):
+                buf.say(_table(["Date", "Activity", "Amount", "Left", "Status"],
+                               [[f"{r.entry_date:%d-%b-%Y}", r.activity, f"{r.amount:.2f}", f"{r.open_amount:.2f}",
+                                 _status_txt(r)] for r in op.itertuples()]))
+    elif sub == "members":
+        used = df_expenses["user_name"].value_counts()
+        buf.say(_table(["Member", "Balance", "Entries", "Removable"],
+                       [[u, _bal_txt(balances.get(u, 0)), int(used.get(u, 0)), "yes" if not used.get(u, 0) else "no"]
+                        for u in all_users]))
+    elif sub == "groups":
+        buf.say(_table(["Group", "Members"], [[g, ", ".join(m)] for g, m in GROUPS.items()]))
+        buf.say("Groups are set in the code (GROUPS) and can't be changed from the console.", "w")
+    elif sub == "ledger":
+        o = _opts(t, a, {"member": "member", "date": "date", "from": "date", "to": "date",
+                         "open": "flag", "paid": "flag", "last": "int"})
+        v = df_view
+        if "member" in o:
+            v = v[v["user_name"] == o["member"]]
+        if "date" in o:
+            v = v[v["entry_date"] == o["date"]]
+        if "from" in o:
+            v = v[v["entry_date"] >= o["from"]]
+        if "to" in o:
+            v = v[v["entry_date"] <= o["to"]]
+        if o.get("open"):
+            v = v[(v["entry_type"] == "charge") & (v["status"] != "paid")]
+        if o.get("paid"):
+            v = v[(v["entry_type"] == "charge") & (v["status"] == "paid")]
+        n = o.get("last", 30)
+        shown = v.tail(n)
+        if shown.empty:
+            buf.say("No entries match.", "w")
+        else:
+            buf.say(_table(["ID", "Date", "Member", "Type", "Category", "Activity", "Amount", "Status"],
+                           [[r.id, f"{r.entry_date:%d-%b-%Y}", r.user_name, r.entry_type, r.category, r.activity,
+                             f"{r.amount:.2f}", _status_txt(r)] for r in shown.itertuples()]))
+            buf.say(f"Showing {len(shown)} of {len(v)} entries (use 'last N' for more).")
+    elif sub == "day":
+        _need(t, a)
+        d = _date(t[a], a)
+        v = df_view[df_view["entry_date"] == d]
+        if v.empty:
+            buf.say(f"No entries on {d:%d-%b-%Y}.", "w")
+            return
+        rows = []
+        for u, g in v.groupby("user_name"):
+            ch, pay = g[g["entry_type"] == "charge"], g[g["entry_type"] == "payment"]
+            left = ch["open_amount"].sum()
+            mark = "" if ch.empty else ("✅" if left < 0.005 else ("🟡" if left < ch["amount"].sum() - 0.005 else "❌"))
+            rows.append([u, f"{ch['amount'].sum():.2f}{mark}" if len(ch) else "-",
+                         f"+{pay['amount'].sum():.2f}" if len(pay) else "-"])
+        ch_all = v[v["entry_type"] == "charge"]
+        rows.append(["TOTAL", f"{ch_all['amount'].sum():.2f}", f"+{v[v['entry_type'] == 'payment']['amount'].sum():.2f}"])
+        buf.say(f"{d:%d-%b-%Y}\n" + _table(["Member", "Charged", "Paid"], rows))
+    elif sub == "entry":
+        _need(t, a)
+        r = _entry_row(_int(t[a], a), a)
+        buf.say(_table(["Field", "Value"], [["id", r["id"]], ["date", f"{r['entry_date']:%d-%b-%Y}"],
+                                            ["member", r["user_name"]], ["type", r["entry_type"]],
+                                            ["category", r["category"]], ["activity", r["activity"]],
+                                            ["amount", f"{r['amount']:.2f}"], ["note", r["note"]]]))
+    elif sub == "activities":
+        cats = [_pick(t[a], ["sports", "food"], a, "category", keyword=True)] if len(t) > a else ["sports", "food"]
+        for c in cats:
+            acts = sports_activities if c == "sports" else food_activities
+            buf.say(f"{c.title()}: " + ", ".join(acts))
+    elif sub == "history":
+        buf.say("\n".join(f"{n:>3}  {c}" for n, c in enumerate(cli["hist"], 1)) or "No commands yet.")
+    elif sub == "system":
+        try:
+            r = conn.query("SELECT COUNT(*) AS n, MAX(id) AS last_id, MAX(created_at) AS last_at FROM expenses;", ttl=0).iloc[0]
+            buf.say(f"Database: connected\nEntries: {int(r['n'])}  ·  last id #{r['last_id']}  ·  last entry {r['last_at']}", "ok")
+        except Exception as e:
+            buf.say(f"% Database: disconnected ({e})", "e")
+
+
+# ---- admin (exec) commands -----------------------------------------------------
+EXEC_PRIV = ["show", "expense", "pay", "settle", "refund", "adjust", "delete", "export", "import", "configure",
+             "test", "selftest", "clear", "history", "disable", "enable", "logout", "exit", "end", "help"]
+EXEC_USER = ["show", "enable", "clear", "history", "logout", "exit", "end", "help"]
+
+
+def _exec(cli, t, buf):
+    c = _pick(t[0], EXEC_PRIV if cli["priv"] else EXEC_USER, 0, "command", keyword=True)
+    if c == "show":
+        _show(cli, t, 1, buf)
+    elif c == "history":
+        _show(cli, ["show", "history"], 1, buf)
+    elif c == "help":
+        _help(cli, "", buf)
+    elif c == "clear":
+        cli["out"].clear()
+        cli["cleared"] = True
+        buf.clear()
+    elif c == "configure":
+        _need(t, 1)
+        _pick(t[1], ["terminal"], 1, "option", keyword=True)
+        cli["mode"] = "config"
+        buf.say("Enter configuration commands, one per line. End with 'end'.")
+    elif c == "test":
+        _need(t, 1)
+        cli["test"] = _pick(t[1], ["on", "off"], 1, "option", keyword=True) == "on"
+        buf.say("Test mode ON - actions show a preview only, nothing is saved." if cli["test"]
+                else "Test mode OFF - confirmed actions are saved.", "w" if cli["test"] else "ok")
+    elif c == "selftest":
+        _selftest(cli, buf)
+    elif c == "disable":
+        cli.update(priv=False, mode="exec")
+        buf.say("Read-only mode. Type 'enable' to get admin commands back.")
+    elif c == "enable":
+        if cli["priv"]:
+            buf.say("Already in admin mode.")
+        else:
+            cli["pending"] = {"need": "pin"}
+            buf.say("Password:", "w")
+    elif c == "logout":
+        cli["logout"] = True
+    elif c in ("exit", "end"):
+        buf.say("% Already at the top level. Use 'logout' to leave admin.", "w")
+    elif c == "export":
+        _need(t, 1)
+        _pick(t[1], ["backup"], 1, "option", keyword=True)
+        cli["export"] = True
+        buf.say("Backup ready - use the download button below the console.", "ok")
+    elif c == "import":
+        buf.say("% File uploads can't be typed. Use Admin → Bulk Operations to upload a CSV.", "w")
+    else:
+        _money(cli, c, t, buf)
+    return False
+
+
+def _money(cli, c, t, buf):
+    if c == "pay":
+        _need(t, 2)
+        u, amt = _member(t[1], 1), _amount(t[2], 2)
+        o = _opts(t, 3, {"date": "date", "note": "text"})
+        d, bal = o.get("date", date.today()), _bal(u)
+        after = bal - amt
+
+        def fn():
+            add_entries([entry(d, u, "payment", PAYMENT_CATEGORY, "Advance Payment", amt, o.get("note"))])
+            return f"Recorded payment {amt:.2f} {CURRENCY} from {u}. Balance now {_bal_txt(after)}."
+        _act(cli, buf, f"Preview: payment {amt:.2f} {CURRENCY} from {u} on {d:%d-%b-%Y}\n"
+                       f"         {_bal_txt(bal)} -> {_bal_txt(after)}", fn)
+
+    elif c == "settle":
+        _need(t, 1)
+        if t[1].lower() == "group":
+            _need(t, 2)
+            g = _group(t[2], 2)
+            d = _opts(t, 3, {"date": "date"}).get("date", date.today())
+            payers = [m for m in GROUPS[g] if balances.get(m, 0) > 0.005]
+            if not payers:
+                raise CliError(f"% {g} has no dues to settle.")
+            total = sum(_bal(m) for m in payers)
+            _act(cli, buf, f"Preview: {g} on {d:%d-%b-%Y}\n" +
+                 "\n".join(f"         {m}: payment {_bal(m):.2f}" for m in payers) + f"\n         total {total:.2f} {CURRENCY}",
+                 lambda: f"{g} settled: {settle_members(payers, d, 'Group Settlement'):.2f} {CURRENCY} recorded.")
+        else:
+            u = _member(t[1], 1)
+            d = _opts(t, 2, {"date": "date"}).get("date", date.today())
+            bal = _bal(u)
+            if bal <= 0:
+                raise CliError(f"% {u} has no dues ({_bal_txt(bal)}).")
+            _act(cli, buf, f"Preview: full settlement - payment {bal:.2f} {CURRENCY} from {u} on {d:%d-%b-%Y} -> settled",
+                 lambda: f"{u} settled: {settle_members([u], d, 'Settlement Payment'):.2f} {CURRENCY} recorded.")
+
+    elif c == "refund":
+        _need(t, 1)
+        u = _member(t[1], 1)
+        d = _opts(t, 2, {"date": "date"}).get("date", date.today())
+        bal = _bal(u)
+        if bal >= 0:
+            raise CliError(f"% {u} has no credit ({_bal_txt(bal)}).")
+        _act(cli, buf, f"Preview: refund {-bal:.2f} {CURRENCY} credit to {u} (Adjustment charge) -> settled",
+             lambda: f"Refunded {refund_credit(u, d):.2f} {CURRENCY} credit to {u}.")
+
+    elif c == "adjust":
+        _need(t, 3)
+        u = _member(t[1], 1)
+        way = _pick(t[2], ["reduce", "add"], 2, "option", keyword=True)
+        amt = _amount(t[3], 3)
+        o = _opts(t, 4, {"reason": "text", "date": "date"})
+        if not o.get("reason", "").strip():
+            raise CliError('% A reason is required: reason "..."')
+        d, bal = o.get("date", date.today()), _bal(u)
+        after = bal - amt if way == "reduce" else bal + amt
+        etype = "payment" if way == "reduce" else "charge"
+        _act(cli, buf, f"Preview: adjustment ({way}) {amt:.2f} {CURRENCY} for {u} on {d:%d-%b-%Y} - \"{o['reason']}\"\n"
+                       f"         {_bal_txt(bal)} -> {_bal_txt(after)}",
+             lambda: (add_entries([entry(d, u, etype, ADJUST_CATEGORY, "Manual adjustment", amt, o["reason"])]),
+                      f"Adjustment saved. {u}: {_bal_txt(after)}.")[1])
+
+    elif c == "expense":
+        _need(t, 6)
+        d = _date(t[1], 1)
+        cat = _pick(t[2], ["Sports", "Food"], 2, "category", keyword=True)
+        act = _pick(t[3], sports_activities if cat == "Sports" else food_activities, 3, f"{cat} activity")
+        total = _amount(t[4], 4)
+        _pick(t[5], ["split"], 5, "option", keyword=True)
+        names = [n for n in _re.split(r"[,\s]+", " ".join(t[6:])) if n]
+        people = []
+        for n in names:
+            m = _member(n, 6)
+            if m in people:
+                raise CliError(f"% {m} is listed twice", 6)
+            people.append(m)
+        shares = split_amount(total, len(people))
+        rows = [entry(d, p, "charge", cat, act, s) for p, s in zip(people, shares)]
+        _act(cli, buf, f"Preview: {cat} / {act} on {d:%d-%b-%Y}, total {total:.2f} {CURRENCY} split {len(people)} ways\n" +
+             "\n".join(f"         {p}: {s:.2f}" for p, s in zip(people, shares)),
+             lambda: (add_entries(rows), f"Recorded {len(rows)} shares for {d:%d %b %Y}.")[1])
+
+    elif c == "delete":
+        _need(t, 2)
+        what = _pick(t[1], ["entry", "day"], 1, "option", keyword=True)
+        if what == "entry":
+            eid = _int(t[2], 2)
+            r = _entry_row(eid, 2)
+            _act(cli, buf, f"Preview: delete #{eid} · {r['entry_date']:%d-%b-%Y} · {r['user_name']} · {r['entry_type']} · "
+                           f"{r['category']} · {r['activity']} · {r['amount']:.2f}",
+                 lambda: (delete_entry(eid), f"Entry #{eid} deleted.")[1])
+        else:
+            d = _date(t[2], 2)
+            who = _opts(t, 3, {"member": "member"}).get("member")
+            day = df_expenses[df_expenses["entry_date"] == d]
+            if who:
+                day = day[day["user_name"] == who]
+            if day.empty:
+                raise CliError(f"% No entries on {d:%d-%b-%Y}" + (f" for {who}" if who else ""))
+            ch = day.loc[day["entry_type"] == "charge", "amount"].sum()
+            pay = day.loc[day["entry_type"] == "payment", "amount"].sum()
+            _act(cli, buf, f"Preview: delete {len(day)} entries on {d:%d-%b-%Y} ({', '.join(sorted(day['user_name'].unique()))})\n"
+                           f"         {ch:,.2f} charged · {pay:,.2f} received - cannot be undone",
+                 lambda: f"Deleted {delete_entries_on(d, who)} entries on {d:%d-%b-%Y}" + (f" for {who}." if who else "."),
+                 need="DELETE")
+
+
+# ---- config modes --------------------------------------------------------------
+def _config(cli, t, buf):
+    c = _pick(t[0], ["member", "no", "activity", "entry", "do", "show", "exit", "end", "help"], 0, "command", keyword=True)
+    if c in ("exit", "end"):
+        cli["mode"] = "exec"
+    elif c == "help":
+        _help(cli, "", buf)
+    elif c == "do":
+        _need(t, 1)
+        return _exec(cli, t[1:], buf)
+    elif c == "show":
+        _show(cli, t, 1, buf)
+    elif c == "member":
+        _need(t, 1)
+        name = " ".join(t[1:]).strip()
+        hit = next((u for u in all_users if u.lower() == name.lower()), None)
+        if hit:
+            cli.update(mode="member", member=hit)
+            return False
+        if cli["test"]:
+            buf.say(f"Preview: add new member {name}", "p")
+            buf.say("[TEST] Preview only - nothing saved.", "w")
+            return False
+        run_write("INSERT INTO participants (name) VALUES (:n) ON CONFLICT DO NOTHING", {"n": name})
+        cli.update(mode="member", member=name)
+        buf.say(f"Member {name} added.", "ok")
+        return True
+    elif c == "activity":
+        _need(t, 2)
+        cat = _pick(t[1], ["Sports", "Food"], 1, "category", keyword=True)
+        name = " ".join(t[2:]).strip()
+        if cli["test"]:
+            buf.say(f"Preview: add {cat} activity \"{name}\"", "p")
+            buf.say("[TEST] Preview only - nothing saved.", "w")
+            return False
+        run_write("INSERT INTO category_activities (category, activity_name) VALUES (:c, :a) "
+                  "ON CONFLICT (category, activity_name) DO NOTHING;", {"c": cat, "a": name})
+        buf.say(f"{cat} activity \"{name}\" added.", "ok")
+        return True
+    elif c == "entry":
+        _need(t, 1)
+        eid = _int(t[1], 1)
+        r = _entry_row(eid, 1)
+        orig = {"entry_date": r["entry_date"], "user_name": r["user_name"], "entry_type": r["entry_type"],
+                "category": r["category"], "activity": None if pd.isna(r["activity"]) else r["activity"],
+                "amount": money(r["amount"]), "note": None if pd.isna(r["note"]) else r["note"]}
+        cli.update(mode="entry", entry=eid, orig=orig, staged=dict(orig))
+        buf.say(f"Editing entry #{eid}. Change fields, then 'commit' to save or 'abort' to discard.")
+    elif c == "no":
+        _need(t, 2)
+        what = _pick(t[1], ["member", "activity"], 1, "option", keyword=True)
+        if what == "member":
+            u = _member(" ".join(t[2:]), 2)
+            n = int((df_expenses["user_name"] == u).sum())
+            if n:
+                raise CliError(f"% {u} has {n} entries and can't be removed. Delete their entries first.")
+            _act(cli, buf, f"Preview: remove member {u}",
+                 lambda: (run_write("DELETE FROM participants WHERE name = :n", {"n": u}), f"Member {u} removed.")[1])
+        else:
+            _need(t, 3)
+            cat = _pick(t[2], ["Sports", "Food"], 2, "category", keyword=True)
+            act = _pick(" ".join(t[3:]), sports_activities if cat == "Sports" else food_activities, 3, f"{cat} activity")
+            _act(cli, buf, f"Preview: remove {cat} activity \"{act}\" (existing entries keep their label)",
+                 lambda: (run_write("DELETE FROM category_activities WHERE LOWER(TRIM(category)) = LOWER(:c) "
+                                    "AND LOWER(TRIM(activity_name)) = LOWER(TRIM(:a));", {"c": cat, "a": act}),
+                          f"{cat} activity \"{act}\" removed.")[1])
+    return False
+
+
+def _member_mode(cli, t, buf):
+    m = cli["member"]
+    c = _pick(t[0], ["show", "pay", "settle", "refund", "adjust", "do", "exit", "end", "help"], 0, "command", keyword=True)
+    if c == "exit":
+        cli.update(mode="config", member=None)
+    elif c == "end":
+        cli.update(mode="exec", member=None)
+    elif c == "help":
+        _help(cli, "", buf)
+    elif c == "do":
+        _need(t, 1)
+        return _exec(cli, t[1:], buf)
+    elif c == "show":
+        _show(cli, ["show", "balance", m], 1, buf)
+    else:
+        _money(cli, c, [c, m] + t[1:], buf)
+    return False
+
+
+ENTRY_FIELDS = {"date": "entry_date", "member": "user_name", "type": "entry_type", "category": "category",
+                "activity": "activity", "amount": "amount", "note": "note"}
+
+
+def _entry_mode(cli, t, buf):
+    c = _pick(t[0], list(ENTRY_FIELDS) + ["show", "commit", "abort", "do", "exit", "end", "help"], 0, "command", keyword=True)
+    s, o, eid = cli["staged"], cli["orig"], cli["entry"]
+    changed = {k for k in s if s[k] != o[k]}
+    if c in ENTRY_FIELDS:
+        _need(t, 1)
+        v = " ".join(t[1:])
+        key = ENTRY_FIELDS[c]
+        s[key] = (_date(v, 1) if c == "date" else _member(v, 1) if c == "member"
+                  else _pick(v, ["charge", "payment"], 1, "type", keyword=True) if c == "type"
+                  else _pick(v, CATEGORIES + ([o["category"]] if o["category"] not in CATEGORIES else []), 1, "category")
+                  if c == "category" else _amount(v, 1) if c == "amount" else (v or None))
+        buf.say(f"{c} -> {s[key]}  (not saved yet - 'commit' to save)")
+    elif c == "show":
+        fmt = lambda k, x: f"{x:%d-%b-%Y}" if k == "entry_date" else (f"{x:.2f}" if k == "amount" else ("" if x is None else x))
+        buf.say(f"Entry #{eid}\n" + _table(["Field", "Saved", "New", ""],
+                                           [[f, fmt(k, o[k]), fmt(k, s[k]), "*" if k in changed else ""]
+                                            for f, k in ENTRY_FIELDS.items()]))
+    elif c == "commit":
+        if not changed:
+            buf.say("Nothing to commit.")
+            cli.update(mode="config", entry=None, staged=None, orig=None)
+            return False
+        if cli["test"]:
+            buf.say(f"Preview: update entry #{eid}: " + ", ".join(sorted(changed)), "p")
+            buf.say("[TEST] Preview only - nothing saved.", "w")
+            return False
+        update_entry(eid, entry(s["entry_date"], s["user_name"], s["entry_type"], s["category"],
+                                s["activity"], s["amount"], s["note"]))
+        cli.update(mode="config", entry=None, staged=None, orig=None)
+        buf.say(f"Entry #{eid} updated.", "ok")
+        return True
+    elif c == "abort":
+        cli.update(mode="config", entry=None, staged=None, orig=None)
+        buf.say("Changes discarded.")
+    elif c == "do":
+        _need(t, 1)
+        return _exec(cli, t[1:], buf)
+    elif c == "help":
+        _help(cli, "", buf)
+    elif c in ("exit", "end"):
+        if changed:
+            raise CliError("% Uncommitted changes - type 'commit' to save or 'abort' to discard.")
+        cli.update(mode="config" if c == "exit" else "exec", entry=None, staged=None, orig=None)
+    return False
+
+
+def _dispatch(cli, t, buf):
+    return {"exec": _exec, "config": _config, "member": _member_mode, "entry": _entry_mode}[cli["mode"]](cli, t, buf)
+
+
+# ---- help & reference ------------------------------------------------------------
+# (mode, syntax, description, example). Examples use {placeholders} filled from live data.
+CLI_REF = [
+    ("show", "show summary", "Totals: dues, credit, received, records", "show summary"),
+    ("show", "show balance [all | <member> | group <name>]", "Balances; for a member also the open charges", "show balance {mdue}"),
+    ("show", "show balance group <name>", "One group and its members", 'show balance group "{g}"'),
+    ("show", "show members", "Members, balances, entry count, removable", "show members"),
+    ("show", "show groups", "Groups and their members (set in code)", "show groups"),
+    ("show", "show ledger [member X] [date D | from D to D] [open|paid] [last N]", "Entries with ✅ / 🟡 / ❌ status",
+     "show ledger member {m} last 10"),
+    ("show", "show day <date>", "One day: charges and payments per member", "show day {d}"),
+    ("show", "show entry <id>", "All fields of one entry", "show entry {id}"),
+    ("show", "show activities [sports|food]", "Activity lists", "show activities"),
+    ("show", "show history", "Commands run this session", "show history"),
+    ("show", "show system", "Database connection and record count", "show system"),
+    ("exec", "expense <date> sports|food <activity> <total> split <m1>,<m2>,...", "Split an expense to the cent (New Entry)",
+     'expense today food "{act}" 30 split {m},{m2}'),
+    ("exec", "pay <member> <amount> [date D] [note \"...\"]", "Record a payment; anything extra stays as credit",
+     'pay {m} 10 note "cash"'),
+    ("exec", "settle <member> [date D]", "Pay exactly the member's current dues", "settle {mdue}"),
+    ("exec", "settle group <group> [date D]", "Pay the dues of every member in a group (guests included)", 'settle group "{gdue}"'),
+    ("exec", "refund <member> [date D]", "Hand back credit (Adjustment charge back to zero)", "refund {mcr}"),
+    ("exec", "adjust <member> reduce|add <amount> reason \"...\" [date D]", "Correction row (reduce or add to dues)",
+     'adjust {m} reduce 1 reason "rounding"'),
+    ("exec", "delete entry <id>", "Delete one entry (asks to confirm)", "delete entry {id}"),
+    ("exec", "delete day <date> [member X]", "Delete a whole day, or one member's entries that day (type DELETE)",
+     "delete day {d} member {dm}"),
+    ("exec", "export backup", "Show the CSV backup download button", "export backup"),
+    ("exec", "import csv", "Points you to Bulk Operations for uploading", "import csv"),
+    ("exec", "configure terminal", "Enter config mode (members, activities, entry edits)", "conf t"),
+    ("exec", "test on|off", "Test mode: actions only preview, nothing is saved", "test on"),
+    ("exec", "selftest", "Run every example in test mode and report PASS / FAIL", "selftest"),
+    ("exec", "disable  /  enable", "Read-only mode (bethak>)  /  back to admin (asks PIN)", "disable"),
+    ("exec", "clear", "Clear the console screen", "clear"),
+    ("exec", "logout", "Leave admin (same as the Logout button)", "logout"),
+    ("config", "member <name>", "Add the member if new, then enter member mode", "member {m}"),
+    ("config", "no member <name>", "Remove a member who has no entries", "no member {mfree}"),
+    ("config", "activity sports|food <name>", "Add an activity", 'activity food "Karak Tea"'),
+    ("config", "no activity sports|food <name>", "Remove an activity", 'no activity food "{act}"'),
+    ("config", "entry <id>", "Open an entry to edit", "entry {id}"),
+    ("config", "do <command>", "Run an admin command without leaving config mode", "do show balance"),
+    ("member", "show", "This member's balance and open charges", "show"),
+    ("member", "pay <amount> [date D] [note \"...\"]", "Payment from this member", "pay 5"),
+    ("member", "settle [date D]", "Pay this member's dues", "settle"),
+    ("member", "refund [date D]", "Refund this member's credit", "refund"),
+    ("member", "adjust reduce|add <amount> reason \"...\"", "Correction for this member", 'adjust add 1 reason "late fee"'),
+    ("entry", "date | member | type | category | activity | amount | note <value>", "Change a field (held until commit)", "amount 9.99"),
+    ("entry", "show", "Saved vs new values", "show"),
+    ("entry", "commit", "Save all changes in one go", "commit"),
+    ("entry", "abort", "Discard the changes", "abort"),
+    ("nav", "exit  /  end", "Up one level  /  straight back to bethak#", "end"),
+    ("nav", "?    |    <command> ?", "List commands for this mode  /  options of a command", "pay ?"),
+    ("nav", "<command> | include <text>", "Show only output lines containing the text", "show members | include due"),
+]
+MODE_LABELS = {"show": "View (bethak#, bethak>, or 'do' in config)", "exec": "Admin actions (bethak#)",
+               "config": "Config mode (bethak(config)#)", "member": "Member mode (bethak(config-member)#)",
+               "entry": "Entry mode (bethak(config-entry)#)", "nav": "Navigation & help (every mode)"}
+
+
+def _samples():
+    """Real names/ids from the data, used to fill the example commands."""
+    users = all_users or ["Member"]
+    used = df_expenses["user_name"].value_counts()
+    m = used.index[0] if len(used) else users[0]
+    due = sorted(((b, u) for u, b in balances.items() if b > 0.005), reverse=True)
+    cr = sorted((b, u) for u, b in balances.items() if b < -0.005)
+    last = df_expenses.sort_values("id").iloc[-1] if not df_expenses.empty else None
+    gdue = next((g for g, ms in GROUPS.items() if any(balances.get(x, 0) > 0.005 for x in ms)), None)
+    q = lambda s: None if s is None else (s if " " not in s else f'"{s}"')
+    return {"m": q(m), "m2": q(next((u for u in users if u != m), m)), "mdue": q(due[0][1]) if due else None,
+            "mcr": q(cr[0][1]) if cr else None, "mfree": q(next((u for u in users if not used.get(u, 0)), None)),
+            "id": int(last["id"]) if last is not None else None,
+            "d": f"{last['entry_date']:%d%b%Y}".lower() if last is not None else None,
+            "dm": q(last["user_name"]) if last is not None else None,
+            "act": (food_activities or ["Others"])[0], "g": next(iter(GROUPS), ""), "gdue": gdue}
+
+
+def _example_seq(mode, ex, smp):
+    """Commands to reach the right mode and run the example; None if no suitable data."""
+    keys = set(_re.findall(r"{(\w+)}", ex))
+    if any(smp.get(k) is None for k in keys):
+        return None
+    ex = ex.format(**smp)
+    who = {"settle": smp["mdue"], "refund": smp["mcr"]}.get(ex.split()[0], smp["m"])
+    pre = {"config": ["conf t"], "member": ["conf t", f"member {who}"] if who else None,
+           "entry": ["conf t", f"entry {smp['id']}"] if smp["id"] else None}.get(mode, [])
+    if pre is None:
+        return None
+    return pre + [ex]
+
+
+def _modes_for(cli):
+    if not cli["priv"]:
+        return {"show", "nav"}
+    return {"exec": {"show", "exec", "nav"}, "config": {"config", "nav"},
+            "member": {"member", "nav"}, "entry": {"entry", "nav"}}[cli["mode"]]
+
+
+def _help(cli, base, buf):
+    rows = [r for r in CLI_REF if r[0] in _modes_for(cli)]
+    if not cli["priv"]:
+        rows += [("exec", "enable", "Back to admin mode (asks PIN)", ""), ("exec", "logout", "Leave admin", "")]
+    words = base.lower().split()
+    for n, w in enumerate(words):
+        rows = [r for r in rows if len(r[1].split()) > n and r[1].split()[n].lower().startswith(w)]
+    if not rows:
+        raise CliError("% Unrecognized command" + (f' "{base}"' if base else ""))
+    buf.say(_table(["Command", "What it does"], [[r[1], r[2]] for r in rows]))
+
+
+def _selftest(cli, buf):
+    """Run every reference example in test mode (nothing is saved) and report the result."""
+    keep = {k: (list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v))
+            for k, v in cli.items() if k != "out"}
+    smp, results = _samples(), []
+    skip = {"logout", "clear", "selftest", "disable", "test", "import"}
+    for mode, _syntax, _desc, ex in CLI_REF:
+        if ex.split()[0] in skip:
+            continue
+        seq = _example_seq(mode, ex, smp)
+        if seq is None:
+            results.append([ex, "SKIP", "no suitable data for this example"])
+            continue
+        cli.update(mode="exec", priv=True, member=None, entry=None, staged=None, orig=None, pending=None, test=True)
+        tmp = _Buf()
+        for cmd in seq:
+            _execute(cli, cmd, tmp)
+        errs = [x for k, x in tmp if k == "e"]
+        results.append([seq[-1], "FAIL" if errs else "PASS", errs[0] if errs else ""])
+    out = cli["out"]
+    cli.clear()
+    cli.update(keep)
+    cli["out"] = out
+    buf.say(_table(["Example", "Result", "Detail"], results))
+    fails = sum(r[1] == "FAIL" for r in results)
+    passed = sum(r[1] == "PASS" for r in results)
+    buf.say(f"Self-test: {passed} passed, {fails} failed, {len(results) - passed - fails} skipped "
+            "(test mode - nothing was saved).", "e" if fails else "ok")
+
+
+# ---- run one line ----------------------------------------------------------------
+def _execute(cli, line, buf):
+    """Parse and run one command line (no echo / history). Returns True if data was written."""
+    line = line.strip()
+    if not line:
+        return False
+    filt = None
+    if " | " in line:
+        line, _, f = line.partition(" | ")
+        ft = f.split(maxsplit=1)
+        if len(ft) < 2 or not "include".startswith(ft[0].lower()):
+            buf.say("% Only '| include <text>' is supported.", "e")
+            return False
+        filt = ft[1].strip().strip('"').lower()
+    out, wrote = _Buf(), False
+    try:
+        if line.endswith("?"):
+            _help(cli, line[:-1].strip(), out)
+        else:
+            wrote = bool(_dispatch(cli, shlex.split(line), out))
+    except ValueError as e:                        # unbalanced quotes from shlex
+        out.say(f"% {e}", "e")
+    except CliError as e:
+        if e.tok is not None:
+            try:
+                toks = shlex.split(line)
+                pos, cur = 0, 0
+                for n, tk in enumerate(toks):
+                    p = line.find(tk, cur)
+                    p = cur if p < 0 else p
+                    if n == e.tok:
+                        pos = p
+                        break
+                    cur = p + len(tk)
+                out.say(" " * (len(_prompt(cli)) + 1 + pos) + "^", "e")
+            except ValueError:
+                pass
+        out.say(e.msg, "e")
+    except Exception as e:
+        out.say(f"% Error: {e}", "e")
+    if filt is not None:
+        out = _Buf([x for x in out if filt in x[1].lower() or x[0] == "e"])
+    buf.extend(out)
+    return wrote
+
+
+def cli_run(line):
+    """Handle one submitted line: confirmations, PIN, echo, history. Returns True if data changed."""
+    cli = _cli()
+    cli["export"] = False
+    buf, wrote = _Buf(), False
+    p = cli.get("pending")
+    if p:
+        cli["pending"] = None
+        if p["need"] == "pin":
+            buf.say("Password: ****")
+            if pin_ok(line.strip()):
+                cli["priv"] = True
+                buf.say("Admin mode enabled.", "ok")
+            else:
+                buf.say("% Bad password.", "e")
+        else:
+            buf.say(f"{_prompt(cli)} {line}", "c")
+            if (p["need"] == "y" and line.strip().lower() in ("y", "yes")) or (p["need"] == "DELETE" and line.strip() == "DELETE"):
+                try:
+                    buf.say(p["fn"](), "ok")
+                    wrote = True
+                except Exception as e:
+                    buf.say(f"% Failed, nothing saved: {e}", "e")
+            else:
+                buf.say("% Cancelled - nothing changed.", "w")
+    else:
+        buf.say(f"{_prompt(cli)} {line}", "c")
+        if line.strip():
+            cli["hist"].append(line.strip())
+        wrote = _execute(cli, line, buf)
+        if cli.pop("cleared", False):
+            buf = _Buf()
+    cli["out"].extend(buf)
+    del cli["out"][:-CLI_MAX_LINES]
+    return wrote
+
+
+def _cli_html(cli):
+    css = {"o": "", "e": "e", "ok": "ok", "w": "w", "p": "p", "c": "c"}
+    lines = "".join(f'<div class="{css.get(k, "")}">{esc(t) or "&nbsp;"}</div>' for k, t in cli["out"])
+    return f'<div class="cli"><div>{lines}</div></div>'
+
+
+def cli_page():
+    cli = _cli()
+    st.subheader("⌨️ Command Console")
+    st.caption("Every admin operation as a command, Cisco-style. Short forms work (sh bal fai). "
+               "Money changes show a preview and ask to confirm; Test mode previews without saving.")
+
+    def _queue(cmds):
+        st.session_state["cli_next"] = list(cmds)
+
+    def _toggle_test():
+        cli["test"] = not cli["test"]
+        cli["out"].append(("w" if cli["test"] else "ok", "Test mode ON - nothing will be saved." if cli["test"]
+                           else "Test mode OFF - confirmed actions are saved."))
+
+    b1, b2, b3, b4 = st.columns(4)
+    b1.button("🧪 Test mode: " + ("ON" if cli["test"] else "OFF"), on_click=_toggle_test, width="stretch",
+              type="primary" if cli["test"] else "secondary")
+    b2.button("✅ Run self-test", on_click=_queue, args=(["selftest"],), width="stretch")
+    b3.button("❓ Help", on_click=_queue, args=(["?"],), width="stretch")
+    b4.button("🧹 Clear screen", on_click=_queue, args=(["clear"],), width="stretch")
+
+    panel = st.empty()
+    pin_wait = (cli.get("pending") or {}).get("need") == "pin"
+    with st.form("cli_form", clear_on_submit=True):
+        f1, f2 = st.columns([6, 1])
+        typed = f1.text_input(_prompt(cli), key="cli_input", type="password" if pin_wait else "default",
+                              placeholder="Password" if pin_wait else "type a command, e.g. show balance  (? for help)")
+        sent = f2.form_submit_button("Run ⏎", width="stretch")
+
+    todo = st.session_state.pop("cli_next", None) or ([typed] if sent else [])
+    wrote = False
+    for cmd in todo:
+        wrote = cli_run(cmd) or wrote
+        if cli.get("logout"):
+            st.session_state.pop("cli", None)
+            st.session_state.authenticated = False
+            st.rerun()
+    if todo:
+        st.rerun()                                  # redraw prompt/screen and reload balances after any command
+
+    panel.markdown(_cli_html(cli), unsafe_allow_html=True)
+    if cli.get("export") and not df_expenses.empty:
+        st.download_button("📥 Download Backup (CSV)", df_expenses.to_csv(index=False), "expense_backup.csv",
+                           width="stretch", key="cli_export_dl")
+
+    with st.expander("📖 Command reference - every command, with a ▶ button to run its example", expanded=False):
+        st.caption("▶ runs the example in the console. Money actions still stop at a preview and ask you to confirm "
+                   "(or show a preview only in Test mode). Examples use real names from your data.")
+        smp = _samples()
+        for mode, label in MODE_LABELS.items():
+            st.markdown(f"**{label}**")
+            for n, (md, syntax, desc, ex) in enumerate(r for r in CLI_REF if r[0] == mode):
+                seq = _example_seq(md, ex, smp)
+                c1, c2, c3, c4 = st.columns([3.2, 3, 2.6, 0.5])
+                c1.code(syntax, language=None)
+                c2.write(desc)
+                c3.code(seq[-1] if seq else ex, language=None)
+                c4.button("▶", key=f"cli_ref_{mode}_{n}", disabled=seq is None, on_click=_queue, args=(seq or [],),
+                          help=" → ".join(seq) if seq else "No suitable data for this example")
+
+
+# =============================================================================
 # 5. TABS
 # =============================================================================
 st.markdown("<style>" + THEME_CSS + "</style>", unsafe_allow_html=True)
@@ -674,7 +1539,8 @@ with tabs[3]:
         with h1:
             admin_task = st.selectbox("Select Administrative Task", [
                 "Credit / Payments", "Member Settlement", "Group Payments", "Adjustments",
-                "Edit / Delete Entries", "Categories Management", "User Management", "Bulk Operations"])
+                "Edit / Delete Entries", "Categories Management", "User Management", "Bulk Operations",
+                "Command Console"])
         with h2:
             st.write(" ")
             if st.button("Logout", width="stretch"):
@@ -892,6 +1758,10 @@ with tabs[3]:
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"Could not delete entries: {e}")
+
+        # ---- Command console ----
+        elif admin_task == "Command Console":
+            cli_page()
 
         # ---- Categories ----
         elif admin_task == "Categories Management":
