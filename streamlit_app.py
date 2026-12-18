@@ -399,7 +399,8 @@ button[kind="primary"]:hover,[data-testid="stBaseButton-primary"]:hover{filter:b
 .bt td.op{color:var(--due)}.bt td.pd{color:var(--ok)}.bt td.na{color:#7c7c8a}
 .bt .sg{color:#b4b4c2}.bt .tt{color:#ececf2;font-weight:500}
 .bt.lg th,.bt.lg td{text-align:left}.bt.lg .n{text-align:right}
-.bt td.pt{color:var(--cr)}
+.bt td.pt,.bt .pp{color:var(--cr)}
+.bt td small{display:block;font-size:11px}
 .dg{background:var(--pn);margin-bottom:12px;color:#ececf2;clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px))}
 .dg summary{list-style:none;display:flex;align-items:center;gap:18px;padding:16px 22px;cursor:pointer;font-size:14px;color:#b4b4c2;transition:background .2s}
 .dg summary::-webkit-details-marker{display:none}
@@ -486,6 +487,7 @@ def breakup_table_html(df):
     per = ch.groupby(["entry_date", "user_name"]).agg(amount=("amount", "sum"), left=("open_amount", "sum")).reset_index()
     users = sorted(df["user_name"].unique())
     cell = {(r.entry_date, r.user_name): (r.amount, r.left) for r in per.itertuples()}
+    paid_in = pay.groupby(["entry_date", "user_name"])["amount"].sum().to_dict()   # payments per member per day
     cat = ch.groupby(["entry_date", "category"])["amount"].sum().unstack(fill_value=0)
     received = pay.groupby("entry_date")["amount"].sum()
     day_total = ch.groupby("entry_date")["amount"].sum()
@@ -495,12 +497,15 @@ def breakup_table_html(df):
     for d in sorted(set(df["entry_date"]), reverse=True):
         tds = []
         for u in users:
-            if (d, u) in cell:
+            parts, cls = [], "na"
+            if (d, u) in cell:                        # charge: ✅ paid, 🟡 partly paid, ❌ open
                 a, left = cell[(d, u)]
-                paid = left < 0.005
-                tds.append(f'<td class="{"" if paid else "op"}">{a:.1f}{"✅" if paid else "❌"}</td>')
-            else:
-                tds.append('<td class="na">-</td>')
+                mark, cls = ("✅", "") if left < 0.005 else (("🟡", "op") if left < a - 0.005 else ("❌", "op"))
+                parts.append(f"{a:.1f}{mark}")
+            if (d, u) in paid_in:                     # payment received from this member on this day
+                parts.append(f'<span class="pp">💳 +{paid_in[(d, u)]:.2f}</span>')
+                cls = cls if (d, u) in cell else "pt"
+            tds.append(f'<td class="{cls}">{"<br>".join(parts) if parts else "-"}</td>')
         sums = "".join(f'<td class="sg">{(cat[c][d] if (c in cat.columns and d in cat.index) else 0):.1f}</td>'
                        for c in ("Sports", "Food"))
         sums += f'<td class="sg">{float(received.get(d, 0)):.1f}</td>'
@@ -672,7 +677,7 @@ with tabs[3]:
                 "Edit / Delete Entries", "Categories Management", "User Management", "Bulk Operations"])
         with h2:
             st.write(" ")
-            if st.button("Logout", use_container_width=True):
+            if st.button("Logout", width="stretch"):
                 st.session_state.authenticated = False
                 st.rerun()
         st.divider()
@@ -762,7 +767,7 @@ with tabs[3]:
                     st.metric("Balance", f"{e['balance']:.2f} {CURRENCY}")
                     payers = [m for m in e["members"] if balances.get(m, 0) > 0.005]
                     if payers and st.button("Settle members' dues", key=f"adm_grp_{e['name']}",
-                                            use_container_width=True):
+                                            width="stretch"):
                         try:
                             paid = settle_members(payers, date.today(), "Group Settlement")
                             flash("admin", f"{e['name']}: recorded {paid:.2f} {CURRENCY} for {', '.join(payers)}.")
@@ -816,7 +821,7 @@ with tabs[3]:
                 if e_date != "All":
                     e_df = e_df[e_df["entry_date"] == e_date]
                 st.dataframe(e_df[["id", "entry_date", "user_name", "entry_type", "category", "activity",
-                                   "amount", "note", "status"]], hide_index=True, use_container_width=True)
+                                   "amount", "note", "status"]], hide_index=True, width="stretch")
                 labels = {int(r.id): f"#{int(r.id)} · {r.entry_date} · {r.user_name} · {r.entry_type} · "
                                      f"{r.category} · {r.amount:.2f}" for r in e_df.itertuples()}
                 if labels:
@@ -980,7 +985,7 @@ with tabs[3]:
                         if new_names:
                             st.warning(f"Not members yet: {', '.join(new_names)}")
                             add_new = st.checkbox("Add them as members during the import", value=True)
-                        st.dataframe(up_df.head(20), use_container_width=True)
+                        st.dataframe(up_df.head(20), width="stretch")
                         st.caption(f"{len(up_df)} rows · charges {up_df.loc[up_df.entry_type == 'charge', 'amount'].sum():,.2f}"
                                    f" · payments {up_df.loc[up_df.entry_type == 'payment', 'amount'].sum():,.2f} {CURRENCY}")
                         if st.button("Confirm Bulk Upload", disabled=bool(new_names) and not add_new):
@@ -995,7 +1000,7 @@ with tabs[3]:
                                 st.error(f"Import failed, nothing was saved: {e}")
             if not df_expenses.empty:
                 st.download_button("📥 Download Backup (CSV)", df_expenses.to_csv(index=False),
-                                   "expense_backup.csv", use_container_width=True)
+                                   "expense_backup.csv", width="stretch")
 
 # --- TAB 5: HEALTH -----------------------------------------------------------
 with tabs[4]:
