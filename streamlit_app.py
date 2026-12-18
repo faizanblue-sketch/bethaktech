@@ -7,40 +7,55 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import text
 
-import ledger
-
 # =============================================================================
 # 1. APP SETUP & CONSTANTS
 # =============================================================================
 st.set_page_config(page_title="Sports & Food Tracker", layout="wide")
 
-conn = st.connection("postgresql", type="sql")
+# pool_pre_ping: Neon suspends idle computes, so test each pooled connection before using it
+conn = st.connection("postgresql", type="sql", pool_pre_ping=True)
 
 CURRENCY = "QAR"
 
 # Groups are settled / displayed together. Anyone not listed is an individual.
+# Guests can sit in a regular member's group so the group settlement pays their dues too.
 GROUPS = {
     "Ahmed's Group": ["Ahmed", "Arsalan", "Kamran"],
     "Kashif's Group": ["Kashif", "Imran"],
 }
 GROUPED_USERS = {u for members in GROUPS.values() for u in members}
 
-DEFAULT_SPORTS = ["Marvel Court Fee", "Shuttles"]
+DEFAULT_SPORTS = ["Marvel Court Fee", "Bowling", "Cricket", "Table Tennis"]
 DEFAULT_FOOD = [
-    "Orange Bethak", "Food Bethak", "Tea/Snacks", "Mandi",
-    "Other", "Lala Dabar", "Cake Castle", "Family Gathering",
+    "Orange Bethak", "Food Bethak", "Tea/Snacks", "Mandi", "Others", "Lala Dabar", "Cake Castle",
+    "Family Gathering", "NANA Tea", "MOM's Tea", "Nelofar Restaurant", "Matka Junction", "Hidden Flavor",
 ]
+
+PAYMENT_CATEGORY = "Payment"      # category used on payment rows
+ADJUST_CATEGORY = "Adjustment"    # category used on manual corrections and credit refunds
+CATEGORIES = ["Sports", "Food", PAYMENT_CATEGORY, ADJUST_CATEGORY]
 
 CENT = Decimal("0.01")
 
 
 # =============================================================================
-# 2. MONEY & LEDGER LOGIC  (all of it lives in ledger.py)
+# 2. MONEY RULES
 # =============================================================================
-# Model: every charge and every payment is its own positive row, rows are never changed or deleted,
-# balance = total charges - total payments (positive = owes, negative = credit).
-money = ledger.money
-split_amount = ledger.split_amount
+# expenses holds two kinds of rows, both with a positive amount:
+#   charge  = a member's share of an expense (or an adjustment that adds to dues)
+#   payment = money received from a member (or an adjustment that reduces dues)
+# balance = total charges - total payments   (positive = owes, negative = advance credit)
+# An advance payment simply leaves a negative balance, which later charges use up.
+
+def money(x):
+    return Decimal(str(x)).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def split_amount(total, n):
+    """Split total into n shares that are whole cents and add up exactly to total."""
+    cents = int(money(total) * 100)
+    base, extra = divmod(cents, n)
+    return [Decimal(base + (1 if i < extra else 0)) / 100 for i in range(n)]
 
 
 def pin_ok(pin):
@@ -52,51 +67,96 @@ def pin_ok(pin):
     return hmac.compare_digest(pin.encode(), expected.encode())
 
 
+def flash(where, msg):
+    st.session_state[f"flash_{where}"] = msg
+
+
+def show_flash(where):
+    msg = st.session_state.pop(f"flash_{where}", None)
+    if msg:
+        st.success(msg)
+
+
 # =============================================================================
-# 3. DATABASE SCHEMA
+# 3. DATABASE SCHEMA  (participants, category_activities, expenses)
 # =============================================================================
-def init_aux_tables():
+SCHEMA_SQL = [
+    "CREATE TABLE IF NOT EXISTS participants (name VARCHAR(100) PRIMARY KEY);",
+    """
+    CREATE TABLE IF NOT EXISTS category_activities (
+        id SERIAL PRIMARY KEY,
+        category VARCHAR(50) NOT NULL,
+        activity_name VARCHAR(100) NOT NULL,
+        CONSTRAINT unique_category_activity UNIQUE (category, activity_name)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS expenses (
+        id SERIAL PRIMARY KEY,
+        entry_date DATE NOT NULL,
+        user_name VARCHAR(100) NOT NULL REFERENCES participants(name) ON UPDATE CASCADE,
+        entry_type VARCHAR(10) NOT NULL DEFAULT 'charge' CHECK (entry_type IN ('charge', 'payment')),
+        category VARCHAR(50) NOT NULL,
+        activity VARCHAR(100),
+        amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+        note TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_expenses_user_date ON expenses (user_name, entry_date, id);",
+]
+
+
+@st.cache_resource
+def init_schema():
     with conn.session as s:
-        s.execute(text("CREATE TABLE IF NOT EXISTS participants (name VARCHAR(100) PRIMARY KEY);"))
-        s.execute(text("""
-            CREATE TABLE IF NOT EXISTS category_activities (
-                id SERIAL PRIMARY KEY,
-                category VARCHAR(50) NOT NULL,
-                activity_name VARCHAR(100) NOT NULL
-            );
-        """))
-        s.execute(text("""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'unique_category_activity') THEN
-                    ALTER TABLE category_activities
-                    ADD CONSTRAINT unique_category_activity UNIQUE (category, activity_name);
-                END IF;
-            END $$;
-        """))
+        for sql in SCHEMA_SQL:
+            s.execute(text(sql))
+        if s.execute(text("SELECT COUNT(*) FROM category_activities;")).scalar() == 0:
+            s.execute(text("INSERT INTO category_activities (category, activity_name) VALUES (:c, :a) "
+                           "ON CONFLICT DO NOTHING;"),
+                      [{"c": "Sports", "a": a} for a in DEFAULT_SPORTS] +
+                      [{"c": "Food", "a": a} for a in DEFAULT_FOOD])
         s.commit()
+    return True
 
 
-# 'ok' = ledger ready, 'legacy' = old paid_status table still in place (migration screen is shown), 'error'
 try:
-    init_aux_tables()
-    SCHEMA_STATE = ledger.init_schema(conn)
+    DB_OK = init_schema()
 except Exception as e:
-    SCHEMA_STATE = "error"
+    DB_OK = False
     st.error(f"Error initializing DB schema: {e}")
 
 
 # =============================================================================
-# 4. DATA LOADING
+# 4. DATA LOADING & WRITES
 # =============================================================================
+EXPENSE_COLS = ["id", "entry_date", "user_name", "entry_type", "category", "activity", "amount", "note"]
+SIGNED = "CASE WHEN entry_type = 'charge' THEN amount ELSE -amount END"
+
+
 def load_expense_data():
-    if SCHEMA_STATE != "ok":
-        return pd.DataFrame(columns=ledger.ACTIVE_COLS)
     try:
-        return ledger.load_active(conn)
+        df = conn.query(f"SELECT {', '.join(EXPENSE_COLS)} FROM expenses ORDER BY entry_date, id;", ttl=0)
     except Exception as e:
         st.error(f"Could not load expenses: {e}")
-        return pd.DataFrame(columns=ledger.ACTIVE_COLS)
+        return pd.DataFrame(columns=EXPENSE_COLS)
+    if df.empty:
+        return pd.DataFrame(columns=EXPENSE_COLS)
+    df["id"] = df["id"].astype(int)
+    df["entry_date"] = pd.to_datetime(df["entry_date"]).dt.date
+    df["amount"] = df["amount"].astype(float)
+    return df
+
+
+def load_balances():
+    """{member: charges - payments}, summed in the database so cents stay exact."""
+    try:
+        df = conn.query(f"SELECT user_name, SUM({SIGNED}) AS balance FROM expenses GROUP BY user_name;", ttl=0)
+        return {r.user_name: round(float(r.balance), 2) for r in df.itertuples()}
+    except Exception as e:
+        st.error(f"Could not load balances: {e}")
+        return {}
 
 
 def load_participants():
@@ -122,6 +182,25 @@ def load_activities(category, fallback):
         return fallback
 
 
+def with_status(df):
+    """Display only: each member's payments cover their oldest charges first.
+    Adds status (paid / partial / open / payment) and open_amount. Nothing is stored."""
+    out = df.copy()
+    out["status"] = ""
+    out["open_amount"] = 0.0
+    for _, g in out.groupby("user_name", sort=False):
+        is_pay = g["entry_type"] == "payment"
+        pool = int(round(g.loc[is_pay, "amount"].sum() * 100))
+        for idx in g.index[~is_pay]:                      # rows are already in date, id order
+            cents = int(round(out.at[idx, "amount"] * 100))
+            used = min(pool, cents)
+            pool -= used
+            out.at[idx, "open_amount"] = (cents - used) / 100
+            out.at[idx, "status"] = "paid" if used == cents else ("partial" if used else "open")
+        out.loc[g.index[is_pay], "status"] = "payment"
+    return out
+
+
 def run_write(sql, params=None):
     """Run one write statement in its own transaction."""
     with conn.session as s:
@@ -129,14 +208,75 @@ def run_write(sql, params=None):
         s.commit()
 
 
-df_expenses = load_expense_data()
-saved_participants = load_participants()
-all_users = sorted(set(saved_participants) | set(df_expenses["user_name"].dropna().unique().tolist()))
-sports_activities = load_activities("Sports", DEFAULT_SPORTS)
-food_activities = load_activities("Food", DEFAULT_FOOD)
+INSERT_SQL = ("INSERT INTO expenses (entry_date, user_name, entry_type, category, activity, amount, note) "
+              "VALUES (:entry_date, :user_name, :entry_type, :category, :activity, :amount, :note);")
 
-balances = ledger.balances_dict(df_expenses)      # {member: charges - payments}, + owes / - credit
-df_view = ledger.allocate_payments(df_expenses)   # read-only: paid / partial / open for each charge
+
+def entry(entry_date, user, entry_type, category, activity, amount, note=None):
+    return {"entry_date": entry_date, "user_name": user, "entry_type": entry_type, "category": category,
+            "activity": activity or None, "amount": money(amount), "note": (note or "").strip() or None}
+
+
+def add_entries(rows, new_members=()):
+    """Insert rows (and any new members first) in one transaction: all saved or none."""
+    if not rows:
+        return
+    with conn.session as s:
+        for m in new_members:
+            s.execute(text("INSERT INTO participants (name) VALUES (:n) ON CONFLICT DO NOTHING;"), {"n": m})
+        s.execute(text(INSERT_SQL), rows)
+        s.commit()
+
+
+def _balance(s, user):
+    return s.execute(text(f"SELECT COALESCE(SUM({SIGNED}), 0) FROM expenses WHERE user_name = :u;"),
+                     {"u": user}).scalar()
+
+
+def settle_members(users, on_date, activity):
+    """Add a payment equal to each member's current dues, all in one transaction. Returns total paid."""
+    total = Decimal("0")
+    with conn.session as s:
+        for u in users:
+            bal = _balance(s, u)
+            if bal > 0:
+                s.execute(text(INSERT_SQL), entry(on_date, u, "payment", PAYMENT_CATEGORY, activity, bal))
+                total += bal
+        s.commit()
+    return total
+
+
+def refund_credit(user, on_date):
+    """Credit handed back in cash: an Adjustment charge that brings the balance to zero."""
+    with conn.session as s:
+        bal = _balance(s, user)
+        if bal >= 0:
+            return Decimal("0")
+        s.execute(text(INSERT_SQL), entry(on_date, user, "charge", ADJUST_CATEGORY, "Credit refund", -bal))
+        s.commit()
+    return -bal
+
+
+def update_entry(entry_id, row):
+    run_write("UPDATE expenses SET entry_date = :entry_date, user_name = :user_name, entry_type = :entry_type, "
+              "category = :category, activity = :activity, amount = :amount, note = :note WHERE id = :id;",
+              {**row, "id": entry_id})
+
+
+def delete_entry(entry_id):
+    run_write("DELETE FROM expenses WHERE id = :id;", {"id": entry_id})
+
+
+if DB_OK:
+    df_expenses = load_expense_data()
+    balances = load_balances()
+else:
+    df_expenses, balances = pd.DataFrame(columns=EXPENSE_COLS), {}
+saved_participants = load_participants() if DB_OK else []
+all_users = sorted(saved_participants)
+sports_activities = load_activities("Sports", DEFAULT_SPORTS) if DB_OK else DEFAULT_SPORTS
+food_activities = load_activities("Food", DEFAULT_FOOD) if DB_OK else DEFAULT_FOOD
+df_view = with_status(df_expenses)   # read-only: paid / partial / open for each charge
 
 
 def entity_balances():
@@ -331,7 +471,7 @@ def net_bars_html(ents):
 
 
 def breakup_table_html(df):
-    """df = ledger.allocate_payments(...) output (active rows with status columns)."""
+    """df = with_status(...) output (rows with status / open_amount columns)."""
     ch = df[df["entry_type"] == "charge"]
     pay = df[df["entry_type"] == "payment"]
     per = ch.groupby(["entry_date", "user_name"]).agg(amount=("amount", "sum"), left=("open_amount", "sum")).reset_index()
@@ -397,32 +537,6 @@ def ledger_html(view):
                       f'<span>{len(g)} entries</span><span class="tot">{" · ".join(parts)}</span>{tag}</summary>{table}</details>')
     return "".join(groups)
 
-
-def render_setup_screen():
-    """Shown instead of the app until the one-time ledger migration has been run."""
-    if SCHEMA_STATE == "error":
-        st.markdown(bar_html("Database setup failed", "See the error above"), unsafe_allow_html=True)
-        return
-    st.markdown(bar_html("One-time upgrade required",
-                         "The database still uses the old paid_status model"), unsafe_allow_html=True)
-    st.write("Your data will be converted to the new ledger: every charge and payment becomes its own row, "
-             "and nothing is changed afterwards. The old table is kept as `expenses_legacy`. "
-             "Each member's balance is checked before and after, and the upgrade is cancelled if any would change.")
-    try:
-        st.dataframe(ledger.legacy_balances(conn), hide_index=True, use_container_width=True)
-    except Exception as e:
-        st.error(f"Could not read current balances: {e}")
-    with st.form("migrate_form"):
-        pin = st.text_input("Admin PIN", type="password")
-        if st.form_submit_button("Run migration", type="primary"):
-            if pin_ok(pin):
-                try:
-                    ledger.migrate_legacy(conn)
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Migration failed and was rolled back: {e}")
-            else:
-                st.error("Incorrect PIN")
 # <<END THEME>>
 
 # =============================================================================
@@ -431,8 +545,8 @@ def render_setup_screen():
 st.markdown("<style>" + THEME_CSS + "</style>", unsafe_allow_html=True)
 st.markdown('<div class="top"><h2>Sports and Food Tracker</h2><div class="pill"><span class="dot"></span>Live data</div></div>',
             unsafe_allow_html=True)
-if SCHEMA_STATE != "ok":
-    render_setup_screen()
+if not DB_OK:
+    st.markdown(bar_html("Database setup failed", "See the error above"), unsafe_allow_html=True)
     st.stop()
 
 tabs = st.tabs(["📊 Group Summary", "📋 Daily Ledger", "📥 New Entry", "🛠️ Admin Control", "🔌 System Health"])
@@ -442,16 +556,19 @@ with tabs[0]:
     if df_expenses.empty:
         st.markdown(hero_html("Group Summary", "No records yet. Add one from the New Entry tab."), unsafe_allow_html=True)
     else:
-        spend = df_expenses[df_expenses["entry_type"] == "charge"].groupby("category")["amount"].sum()
-        totals = ledger.summarize(df_expenses)
+        charges = df_expenses[df_expenses["entry_type"] == "charge"]
+        spend = charges.groupby("category")["amount"].sum()
         st.markdown(hero_html("Group Summary",
                               f"Dues, credits and payments across {len(all_users)} members, live from your database.",
                               split_bar_html(float(spend.get("Food", 0)), float(spend.get("Sports", 0)))),
                     unsafe_allow_html=True)
+        due_total = sum(b for b in balances.values() if b > 0)
+        credit_total = sum(-b for b in balances.values() if b < 0)
+        received = df_expenses.loc[df_expenses["entry_type"] == "payment", "amount"].sum()
         st.markdown(tiles_html([
-            ("Outstanding dues", f"{totals['due'].sum():,.2f}", CURRENCY, "due"),
-            ("Credit held", f"{totals['credit'].sum():,.2f}", CURRENCY, "cr"),
-            ("Total received", f"{totals['total_payments'].sum():,.2f}", CURRENCY, ""),
+            ("Outstanding dues", f"{due_total:,.2f}", CURRENCY, "due"),
+            ("Credit held", f"{credit_total:,.2f}", CURRENCY, "cr"),
+            ("Total received", f"{received:,.2f}", CURRENCY, ""),
             ("Records", f"{len(df_expenses):,}", "All time", ""),
         ]), unsafe_allow_html=True)
         ents = entity_balances()
@@ -481,6 +598,9 @@ with tabs[1]:
 # --- TAB 3: NEW ENTRY --------------------------------------------------------
 with tabs[2]:
     st.markdown(bar_html("Add New Record", "Shares are rounded to cents and always add up to the total"), unsafe_allow_html=True)
+    show_flash("entry")
+    if not all_users:
+        st.info("Add members first from Admin Control → User Management.")
     with st.form("expense_form", clear_on_submit=True):
         event_date = st.date_input("Event Date", value=date.today())
         c1, c2 = st.columns(2)
@@ -502,65 +622,58 @@ with tabs[2]:
             if food_total > 0 and not food_sel:
                 problems.append("Food amount entered but no consumers selected.")
 
-            entries = []
+            rows = []
             for cat, act, total, people in (("Sports", sports_act, sports_total, sports_sel),
                                             ("Food", food_act, food_total, food_sel)):
                 if people and total > 0:
                     for person, share in zip(people, split_amount(total, len(people))):
-                        entries.append({"entry_date": event_date, "user": person, "category": cat,
-                                        "activity": act, "amount": share})
+                        rows.append(entry(event_date, person, "charge", cat, act, share))
             if problems:
                 for msg in problems:
                     st.error(msg)
-            elif not entries:
+            elif not rows:
                 st.warning("Nothing to record.")
             else:
                 try:
-                    ledger.add_charges(conn, entries)
-                    st.success("✅ Recorded!")
+                    add_entries(rows)
+                    flash("entry", f"✅ Recorded {len(rows)} shares for {event_date:%d %b %Y}.")
                     st.rerun()
                 except Exception as e:
                     st.error(f"Could not save: {e}")
 
 # --- TAB 4: ADMIN ------------------------------------------------------------
 with tabs[3]:
-    st.markdown(bar_html("Admin Control Center", "Credits, settlements, records and members"), unsafe_allow_html=True)
+    st.markdown(bar_html("Admin Control Center", "Payments, settlements, adjustments, records and members"),
+                unsafe_allow_html=True)
 
     if not st.session_state.get("authenticated"):
         with st.form("admin_login"):
             pin = st.text_input("Enter Admin PIN", type="password")
             if st.form_submit_button("Login"):
-                try:
-                    expected = str(st.secrets["admin"]["pin"])
-                except Exception:
-                    st.error("Admin PIN is not configured in secrets.")
-                    expected = None
-                if expected is not None:
-                    if hmac.compare_digest(pin.encode(), expected.encode()):
-                        st.session_state.authenticated = True
-                        st.rerun()
-                    else:
-                        st.error("Incorrect PIN")
+                if pin_ok(pin):
+                    st.session_state.authenticated = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect PIN")
     else:
         h1, h2 = st.columns([3, 1])
         with h1:
             admin_task = st.selectbox("Select Administrative Task", [
-                "Credit / Payments", "Member Settlement", "Group Payments", "Void Entries",
-                "Categories Management", "User Management", "Bulk Operations"])
+                "Credit / Payments", "Member Settlement", "Group Payments", "Adjustments",
+                "Edit / Delete Entries", "Categories Management", "User Management", "Bulk Operations"])
         with h2:
             st.write(" ")
             if st.button("Logout", use_container_width=True):
                 st.session_state.authenticated = False
                 st.rerun()
         st.divider()
+        show_flash("admin")
 
         # ---- Credit / Payments ----
         if admin_task == "Credit / Payments":
             st.subheader("💳 Payment / Advance Credit")
-            st.caption("Each payment is saved as its own new row and clears the member's oldest dues first. "
-                       "Anything above their dues stays as credit. Nothing already saved is changed.")
-            if st.session_state.get("flash"):
-                st.success(st.session_state.pop("flash"))
+            st.caption("A payment is saved as its own row. It clears the member's dues, and anything above "
+                       "their dues stays as advance credit that later charges use up automatically.")
             if not all_users:
                 st.info("Add members first.")
             else:
@@ -568,6 +681,8 @@ with tabs[3]:
                 c_user = cc1.selectbox("Member", all_users, key="cr_user")
                 c_amt = cc2.number_input(f"Amount ({CURRENCY})", min_value=0.0, step=5.0, key="cr_amt")
                 c_date = cc3.date_input("Payment Date", value=date.today(), key="cr_date")
+                c_note = st.text_input("Note (optional)", key="cr_note",
+                                       placeholder="e.g. paid by Ahmed for his guest")
 
                 bal = money(balances.get(c_user, 0.0))
                 p1, p2, p3 = st.columns(3)
@@ -579,12 +694,15 @@ with tabs[3]:
 
                 if st.button("Apply Payment", type="primary", disabled=c_amt <= 0, key="cr_apply"):
                     try:
-                        r = ledger.record_payment(conn, c_user, c_amt, c_date)
-                        msg = f"Recorded {r['paid']:.2f} {CURRENCY} from {c_user}; cleared {r['cleared']:.2f} of dues. "
-                        msg += (f"Credit remaining: {r['credit']:.2f} {CURRENCY}." if r["credit"] > 0
-                                else f"Still due: {r['due']:.2f} {CURRENCY}." if r["due"] > 0
-                                else "Fully settled.")
-                        st.session_state["flash"] = msg
+                        amt = money(c_amt)
+                        add_entries([entry(c_date, c_user, "payment", PAYMENT_CATEGORY,
+                                           "Advance Payment", amt, c_note)])
+                        after = bal - amt
+                        cleared = min(max(bal, Decimal("0")), amt)
+                        msg = f"Recorded {amt:.2f} {CURRENCY} from {c_user}; cleared {cleared:.2f} of dues. "
+                        msg += (f"Credit remaining: {-after:.2f} {CURRENCY}." if after < 0
+                                else f"Still due: {after:.2f} {CURRENCY}." if after > 0 else "Fully settled.")
+                        flash("admin", msg)
                         st.rerun()
                     except Exception as e:
                         st.error(f"Could not record payment: {e}")
@@ -603,18 +721,28 @@ with tabs[3]:
                     if net > 0:
                         st.metric("Dues", f"{net:.2f} {CURRENCY}")
                         if st.button(f"Record full payment from {user}", key=f"adm_set_{user}"):
-                            ledger.settle_balance(conn, user, date.today())
-                            st.rerun()
+                            try:
+                                paid = settle_members([user], date.today(), "Settlement Payment")
+                                flash("admin", f"Recorded {paid:.2f} {CURRENCY} from {user}. Fully settled.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not settle: {e}")
                     else:
                         st.metric("Credit Held", f"{abs(net):.2f} {CURRENCY}")
                         if st.button(f"Refund credit to {user}", key=f"adm_ref_{user}"):
-                            ledger.refund_credit(conn, user, date.today())
-                            st.rerun()
+                            try:
+                                refunded = refund_credit(user, date.today())
+                                flash("admin", f"Refunded {refunded:.2f} {CURRENCY} credit to {user}.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not refund: {e}")
             render_in_grid(active, 2, _member_card)
 
         # ---- Group Payments ----
         elif admin_task == "Group Payments":
             st.subheader("🤝 Consolidated Group Liabilities")
+            st.caption("Settling a group records a payment for each member with dues (guests included), "
+                       "all in one step: either every payment is saved or none is.")
             ents = [e for e in entity_balances() if abs(e["balance"]) > 0.005]
             if not ents:
                 st.success("Everyone is settled 🎉")
@@ -626,40 +754,100 @@ with tabs[3]:
                     payers = [m for m in e["members"] if balances.get(m, 0) > 0.005]
                     if payers and st.button("Settle members' dues", key=f"adm_grp_{e['name']}",
                                             use_container_width=True):
-                        for m in payers:
-                            ledger.settle_balance(conn, m, date.today(), "Group Settlement")
-                        st.rerun()
+                        try:
+                            paid = settle_members(payers, date.today(), "Group Settlement")
+                            flash("admin", f"{e['name']}: recorded {paid:.2f} {CURRENCY} for {', '.join(payers)}.")
+                            st.rerun()
+                        except Exception as ex:
+                            st.error(f"Could not settle group: {ex}")
                     elif not payers:
                         st.caption("Only credit held, nothing to collect.")
             render_in_grid(ents, 3, _group_card)
 
-        # ---- Void Entries ----
-        elif admin_task == "Void Entries":
-            st.subheader("🧾 Void a mistaken entry")
-            st.caption("Entries are never edited or deleted. Voiding cancels a row: it stays in the database "
-                       "but no longer counts towards any balance. Re-enter the correct entry from New Entry or Credit / Payments.")
+        # ---- Adjustments ----
+        elif admin_task == "Adjustments":
+            st.subheader("⚖️ Balance Adjustment")
+            st.caption("For corrections that aren't a real expense or payment, e.g. an overcharge or a waived amount. "
+                       "Saved as an Adjustment row so it shows in the ledger.")
+            if not all_users:
+                st.info("Add members first.")
+            else:
+                with st.form("adjust_form", clear_on_submit=True):
+                    a1, a2, a3 = st.columns(3)
+                    a_user = a1.selectbox("Member", all_users)
+                    a_amt = a2.number_input(f"Amount ({CURRENCY})", min_value=0.0, step=1.0)
+                    a_date = a3.date_input("Date", value=date.today())
+                    a_dir = st.radio("Adjustment", ["Reduce dues / add credit", "Add to dues"], horizontal=True)
+                    a_note = st.text_input("Reason (required)")
+                    if st.form_submit_button("Save adjustment", type="primary"):
+                        if a_amt <= 0 or not a_note.strip():
+                            st.error("Enter an amount above zero and a reason.")
+                        else:
+                            etype = "payment" if a_dir.startswith("Reduce") else "charge"
+                            try:
+                                add_entries([entry(a_date, a_user, etype, ADJUST_CATEGORY,
+                                                   "Manual adjustment", a_amt, a_note)])
+                                flash("admin", f"Adjustment of {money(a_amt):.2f} {CURRENCY} saved for {a_user}.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not save adjustment: {e}")
+
+        # ---- Edit / Delete Entries ----
+        elif admin_task == "Edit / Delete Entries":
+            st.subheader("✏️ Edit or Delete an Entry")
             if df_expenses.empty:
                 st.info("No records.")
             else:
-                vf1, vf2 = st.columns(2)
-                v_user = vf1.selectbox("Member", all_users, key="void_user")
-                v_df = df_view[df_view["user_name"] == v_user].sort_values(["entry_date", "id"], ascending=False)
-                v_date = vf2.selectbox("Date", ["All"] + sorted(v_df["entry_date"].unique(), reverse=True), key="void_date")
-                if v_date != "All":
-                    v_df = v_df[v_df["entry_date"] == v_date]
-                st.dataframe(v_df[["id", "entry_date", "entry_type", "category", "activity", "amount", "status"]],
-                             hide_index=True, use_container_width=True)
-                labels = {int(r.id): f"#{int(r.id)} · {r.entry_date} · {r.entry_type} · {r.category} · {r.amount:.2f}"
-                          for r in v_df.itertuples()}
+                ef1, ef2 = st.columns(2)
+                e_user = ef1.selectbox("Member", ["All"] + all_users, key="edit_user")
+                e_df = df_view if e_user == "All" else df_view[df_view["user_name"] == e_user]
+                e_df = e_df.sort_values(["entry_date", "id"], ascending=False)
+                e_date = ef2.selectbox("Date", ["All"] + sorted(e_df["entry_date"].unique(), reverse=True),
+                                       key="edit_date")
+                if e_date != "All":
+                    e_df = e_df[e_df["entry_date"] == e_date]
+                st.dataframe(e_df[["id", "entry_date", "user_name", "entry_type", "category", "activity",
+                                   "amount", "note", "status"]], hide_index=True, use_container_width=True)
+                labels = {int(r.id): f"#{int(r.id)} · {r.entry_date} · {r.user_name} · {r.entry_type} · "
+                                     f"{r.category} · {r.amount:.2f}" for r in e_df.itertuples()}
                 if labels:
-                    v_id = st.selectbox("Entry to void", list(labels), format_func=labels.get, key="void_id")
-                    v_reason = st.text_input("Reason (required)", key="void_reason")
-                    if st.button("Void entry", type="primary", disabled=not v_reason.strip(), key="void_go"):
+                    e_id = st.selectbox("Entry", list(labels), format_func=labels.get, key="edit_id")
+                    row = df_expenses[df_expenses["id"] == e_id].iloc[0]
+                    cats = CATEGORIES if row["category"] in CATEGORIES else CATEGORIES + [row["category"]]
+                    users = all_users if row["user_name"] in all_users else all_users + [row["user_name"]]
+                    with st.form(f"edit_form_{e_id}"):
+                        f1, f2, f3 = st.columns(3)
+                        n_date = f1.date_input("Date", value=row["entry_date"])
+                        n_user = f2.selectbox("Member", users, index=users.index(row["user_name"]))
+                        n_type = f3.selectbox("Type", ["charge", "payment"],
+                                              index=0 if row["entry_type"] == "charge" else 1)
+                        f4, f5, f6 = st.columns(3)
+                        n_cat = f4.selectbox("Category", cats, index=cats.index(row["category"]))
+                        n_act = f5.text_input("Activity", value="" if pd.isna(row["activity"]) else row["activity"])
+                        n_amt = f6.number_input(f"Amount ({CURRENCY})", min_value=0.01, step=1.0,
+                                                value=float(row["amount"]))
+                        n_note = st.text_input("Note", value="" if pd.isna(row["note"]) else row["note"])
+                        b1, b2, b3 = st.columns([1, 1, 2])
+                        save = b1.form_submit_button("Save changes", type="primary")
+                        confirm = b3.checkbox("Yes, delete this entry permanently")
+                        remove = b2.form_submit_button("Delete entry")
+                    if save:
                         try:
-                            ledger.void_entry(conn, v_id, v_reason)
+                            update_entry(e_id, entry(n_date, n_user, n_type, n_cat, n_act, n_amt, n_note))
+                            flash("admin", f"Entry #{e_id} updated.")
                             st.rerun()
                         except Exception as e:
-                            st.error(f"Could not void entry: {e}")
+                            st.error(f"Could not update entry: {e}")
+                    if remove:
+                        if not confirm:
+                            st.warning("Tick the confirmation box to delete.")
+                        else:
+                            try:
+                                delete_entry(e_id)
+                                flash("admin", f"Entry #{e_id} deleted.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not delete entry: {e}")
 
         # ---- Categories ----
         elif admin_task == "Categories Management":
@@ -693,6 +881,7 @@ with tabs[3]:
 
         # ---- Users ----
         elif admin_task == "User Management":
+            used_names = set(df_expenses["user_name"])
             u1, u2 = st.columns([1, 2])
             with u1:
                 nu = st.text_input("New Member Name")
@@ -708,30 +897,38 @@ with tabs[3]:
                     r1, r2 = st.columns([3, 1])
                     bal = balances.get(p, 0)
                     r1.write(f"👤 {p}  ·  {balance_label(bal).replace('**', '')}")
-                    if r2.button("🗑️", key=f"adm_du_{p}", disabled=abs(bal) > 0.005,
-                                 help="Members with an open balance can't be removed."):
-                        run_write("DELETE FROM participants WHERE name = :n", {"n": p})
-                        st.rerun()
+                    if r2.button("🗑️", key=f"adm_du_{p}", disabled=p in used_names,
+                                 help="Members with entries can't be removed. Delete their entries first."):
+                        try:
+                            run_write("DELETE FROM participants WHERE name = :n", {"n": p})
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Could not remove member: {e}")
 
         # ---- Bulk ----
         elif admin_task == "Bulk Operations":
             st.caption("CSV columns: entry_date, user_name, category, amount (always positive). "
-                       "Optional: activity, entry_type ('charge' or 'payment', default charge).")
+                       "Optional: activity, note, entry_type ('charge' or 'payment', default charge).")
             csv_file = st.file_uploader("Upload entries CSV", type="csv")
             if csv_file:
                 up_df = pd.read_csv(csv_file)
+                up_df.columns = [c.strip().lower() for c in up_df.columns]
                 missing = {"entry_date", "user_name", "category", "amount"} - set(up_df.columns)
                 if missing:
                     st.error(f"Missing columns: {', '.join(sorted(missing))}")
                 else:
-                    up_df["entry_date"] = pd.to_datetime(up_df["entry_date"]).dt.date
+                    up_df["entry_date"] = pd.to_datetime(up_df["entry_date"], errors="coerce").dt.date
                     up_df["amount"] = pd.to_numeric(up_df["amount"], errors="coerce")
+                    up_df["user_name"] = up_df["user_name"].astype(str).str.strip()
+                    for opt in ("activity", "note"):
+                        if opt not in up_df.columns:
+                            up_df[opt] = None
                     if "entry_type" not in up_df.columns:
                         up_df["entry_type"] = "charge"
                     up_df["entry_type"] = up_df["entry_type"].astype(str).str.strip().str.lower()
-                    if "activity" not in up_df.columns:
-                        up_df["activity"] = None
                     problems = []
+                    if up_df["entry_date"].isna().any():
+                        problems.append("Some entry_date values could not be read as dates.")
                     if up_df["amount"].isna().any() or (up_df["amount"] <= 0).any():
                         problems.append("Every amount must be a number greater than zero.")
                     if (~up_df["entry_type"].isin(["charge", "payment"])).any():
@@ -739,14 +936,21 @@ with tabs[3]:
                     for msg in problems:
                         st.error(msg)
                     if not problems:
+                        new_names = sorted(set(up_df["user_name"]) - set(saved_participants))
+                        add_new = True
+                        if new_names:
+                            st.warning(f"Not members yet: {', '.join(new_names)}")
+                            add_new = st.checkbox("Add them as members during the import", value=True)
                         st.dataframe(up_df.head(20), use_container_width=True)
-                        if st.button("Confirm Bulk Upload"):
+                        st.caption(f"{len(up_df)} rows · charges {up_df.loc[up_df.entry_type == 'charge', 'amount'].sum():,.2f}"
+                                   f" · payments {up_df.loc[up_df.entry_type == 'payment', 'amount'].sum():,.2f} {CURRENCY}")
+                        if st.button("Confirm Bulk Upload", disabled=bool(new_names) and not add_new):
                             try:
-                                ledger.add_entries(conn, [
-                                    {"entry_date": r.entry_date, "user": r.user_name, "entry_type": r.entry_type,
-                                     "category": r.category, "activity": None if pd.isna(r.activity) else r.activity,
-                                     "amount": r.amount} for r in up_df.itertuples()])
-                                st.success(f"Imported {len(up_df)} rows.")
+                                add_entries([entry(r.entry_date, r.user_name, r.entry_type, r.category,
+                                                   None if pd.isna(r.activity) else r.activity, r.amount,
+                                                   None if pd.isna(r.note) else str(r.note))
+                                             for r in up_df.itertuples()], new_names)
+                                flash("admin", f"Imported {len(up_df)} rows.")
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Import failed, nothing was saved: {e}")
