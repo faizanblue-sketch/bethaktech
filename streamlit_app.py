@@ -267,6 +267,15 @@ def delete_entry(entry_id):
     run_write("DELETE FROM expenses WHERE id = :id;", {"id": entry_id})
 
 
+def delete_entries_on(entry_date, user=None):
+    """Delete every entry on one date (all members, or one member). Returns rows deleted."""
+    sql = "DELETE FROM expenses WHERE entry_date = :d" + (" AND user_name = :u" if user else "") + ";"
+    with conn.session as s:
+        n = s.execute(text(sql), {"d": entry_date, "u": user}).rowcount
+        s.commit()
+    return n
+
+
 if DB_OK:
     df_expenses = load_expense_data()
     balances = load_balances()
@@ -848,6 +857,36 @@ with tabs[3]:
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Could not delete entry: {e}")
+
+                # -- Delete every record on the selected date --
+                if e_date != "All":
+                    st.divider()
+                    st.markdown(f"#### 🗑️ Delete all records on {e_date:%d %b %Y}")
+                    scope_opts = ["All members"] + ([e_user] if e_user != "All" else [])
+                    scope = st.radio("Delete for", scope_opts, horizontal=True, key=f"day_scope_{e_date}")
+                    day = df_expenses[df_expenses["entry_date"] == e_date]
+                    if scope != "All members":
+                        day = day[day["user_name"] == scope]
+                    ch = day.loc[day["entry_type"] == "charge", "amount"].sum()
+                    pay = day.loc[day["entry_type"] == "payment", "amount"].sum()
+                    st.caption(f"{len(day)} entries ({', '.join(sorted(day['user_name'].unique()))}): "
+                               f"{ch:,.2f} {CURRENCY} charged, {pay:,.2f} {CURRENCY} received. "
+                               "Balances change by these amounts. This cannot be undone, so download a backup first "
+                               "(Bulk Operations) if unsure.")
+                    with st.form(f"del_day_form_{e_date}_{scope}"):
+                        typed = st.text_input("Type DELETE to confirm")
+                        if st.form_submit_button(f"Delete all {len(day)} entries", type="primary"):
+                            if typed.strip().upper() != "DELETE":
+                                st.warning("Type DELETE in the box to confirm.")
+                            else:
+                                try:
+                                    n = delete_entries_on(e_date, None if scope == "All members" else scope)
+                                    st.session_state.pop("edit_date", None)
+                                    flash("admin", f"Deleted {n} entries on {e_date:%d %b %Y}"
+                                                   f"{'' if scope == 'All members' else ' for ' + scope}.")
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"Could not delete entries: {e}")
 
         # ---- Categories ----
         elif admin_task == "Categories Management":
